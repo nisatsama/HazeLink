@@ -5,7 +5,7 @@
  * - Receive observation messages from the SQS FIFO queue (batchSize: 1).
  * - Perform persistent idempotency check (prevent duplicate observations).
  * - Store valid observations in DynamoDB.
- * - Trigger stop status recalculation via the status engine.
+ * - Trigger stop status recalculation via the uncertainty-aware status engine.
  * - Handle failures with retry behaviour and DLQ redrive.
  *
  * The handler processes one message at a time (batchSize: 1) to preserve
@@ -14,9 +14,27 @@
  * Idempotency is enforced by checking the idempotency table before persisting.
  * If a message with the same reportId has already been processed, it is silently
  * acknowledged without re-inserting the observation.
+ *
+ * Architecture decision: The status recalculation uses the deterministic
+ * statusEngine.process() function to calculate evidence strength, agreement,
+ * corroboration, and classification. The full engine result is persisted to
+ * DynamoDB stop statuses table, replacing placeholder heuristic logic.
  */
 import { SQSClient, DeleteMessageCommand } from "@aws-sdk/client-sqs";
-import { DynamoDBClient, PutItemCommand, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import {
+  DynamoDBClient,
+  PutItemCommand,
+  UpdateItemCommand,
+  GetItemCommand,
+  QueryCommand,
+} from "@aws-sdk/client-dynamodb";
+import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
+
+import { process as statusEngineProcess } from "../domain/statusEngine";
+import {
+  ObservationRecord,
+  StopStatusCategory,
+} from "../domain/types";
 
 // Minimal interfaces for type checking without full AWS SDK dependencies
 interface MinimalSQSMessage {
@@ -35,14 +53,6 @@ interface MinimalSQSMessage {
   MD5OfBody: string;
   eventSource: string;
   eventSourceArn: string;
-}
-
-interface MinimalDynamoDBRecord {
-  TableName: string;
-  Item: Record<string, any>;
-  ConditionExpression?: string;
-  ExpressionAttributeNames?: Record<string, string>;
-  ExpressionAttributeValues?: Record<string, any>;
 }
 
 // Client instances (in real deployment these would be initialized with proper config)
@@ -104,11 +114,12 @@ export async function processSQSMessage(
     };
   }
 
-  // Update the stop status based on the new observation
+  // Update the stop status using the uncertainty-aware status engine
   const statusResult = await recalculateStopStatus(stopId);
-  if (statusResult.status !== "ok" && statusResult.action !== "skipped") {
+  if (statusResult.status !== "ok") {
     // Status recalculation failed, but the observation was stored
     // This is not a critical failure for the MVP
+    console.error("Status recalculation failed:", statusResult.reason);
   }
 
   // Delete the message from the queue (successful processing)
@@ -225,60 +236,55 @@ async function deleteMessage(receiptHandle: string): Promise<void> {
   }
 }
 
-/** Recalculate stop status based on recent observations */
-async function recalculateStopStatus(stopId: string): Promise<{ status: string; reason: string }> {
+/** Recalculate stop status using the uncertainty-aware status engine */
+async function recalculateStopStatus(stopId: string): Promise<{
+  status: string;
+  reason: string;
+}> {
   try {
     // Fetch recent observations for this stop
     const recentObservations = await getRecentObservations(stopId);
 
     if (recentObservations.length === 0) {
       // No observations — status should be UNKNOWN
-      await updateStopStatus(stopId, "UNKNOWN", 0, new Date().toISOString(), "No recent observations available");
+      await updateStopStatus(
+        stopId,
+        "UNKNOWN",
+        0,
+        new Date().toISOString(),
+        "No recent observations available",
+        "No observations found"
+      );
       return { status: "ok", reason: "No observations found, status set to UNKNOWN" };
     }
 
-    // Use the status engine to calculate the new status
-    // In a full implementation, this would call the domain status engine
-    // For now, use a simple heuristic based on observation types
+    // Convert stored observations to the format expected by the status engine
+    const observations: ObservationRecord[] = recentObservations.map(
+      (obs: any) => ({
+        reportId: obs.reportId || obs.S,
+        stopId: obs.stopId || obs.S,
+        eventType: obs.eventType as "VEHICLE_SEEN" | "VEHICLE_FULL" | "FOG_DELAY" | "SERVICE_PAUSED" | "SERVICE_RESUMED",
+        reporterId: obs.reporterId || obs.S,
+        receivedAt: obs.receivedAt || obs.S,
+      })
+    );
 
-    const eventTypes = recentObservations.map((obs: any) => obs.eventType);
+    // Use the uncertainty-aware status engine to calculate status
+    const engineResult = await statusEngineProcess(observations);
 
-    // Count occurrences of each event type
-    const counts: Record<string, number> = {};
-    eventTypes.forEach((et: string) => {
-      counts[et] = (counts[et] || 0) + 1;
-    });
-
-    // Determine dominant status
-    let dominantStatus: string = "UNKNOWN";
-    let dominantCount = 0;
-
-    if (counts["VEHICLE_SEEN"] || counts["SERVICE_RESUMED"]) {
-      dominantStatus = "ACTIVE";
-      dominantCount = counts["VEHICLE_SEEN"] + counts["SERVICE_RESUMED"];
-    } else if (counts["VEHICLE_FULL"]) {
-      dominantStatus = "LIMITED_CAPACITY";
-      dominantCount = counts["VEHICLE_FULL"];
-    } else if (counts["FOG_DELAY"]) {
-      dominantStatus = "FOG_DELAY";
-      dominantCount = counts["FOG_DELAY"];
-    } else if (counts["SERVICE_PAUSED"]) {
-      dominantStatus = "POSSIBLY_DISRUPTED";
-      dominantCount = counts["SERVICE_PAUSED"];
-    }
-
-    // Update the stop status in DynamoDB
+    // Persist the full engine result to DynamoDB
     await updateStopStatus(
       stopId,
-      dominantStatus as "ACTIVE" | "LIMITED_CAPACITY" | "FOG_DELAY" | "POSSIBLY_DISRUPTED" | "UNKNOWN" | "CONFLICTING_REPORTS",
-      50, // placeholder evidence strength
-      new Date().toISOString(),
-      `Calculated from ${dominantCount} observation(s)`
+      engineResult.status,
+      engineResult.evidenceStrength,
+      engineResult.lastUpdated,
+      engineResult.explanation,
+      `Calculated using ${engineResult.uniqueReporterCount} unique reporters, evidence strength ${engineResult.evidenceStrength}`
     );
 
     return {
       status: "ok",
-      reason: `Stop status recalculated to ${dominantStatus}`,
+      reason: `Stop status recalculated to ${engineResult.status} (evidence strength ${engineResult.evidenceStrength})`,
     };
   } catch (error) {
     console.error("Recalculate stop status error:", error);
@@ -306,7 +312,7 @@ async function getRecentObservations(stopId: string): Promise<any[]> {
       return [];
     }
 
-    return response.Items.map((item: any) => unmarshall(item));
+    return response.Items.map((item) => unmarshall(item));
   } catch (error) {
     console.error("Get recent observations error:", error);
     return [];
@@ -319,14 +325,15 @@ async function updateStopStatus(
   status: string,
   evidenceStrength: number,
   latestObservationAt: string,
-  explanation: string
+  explanation: string,
+  reason: string
 ): Promise<void> {
   try {
     const input = {
       TableName: "STOP_STATUSES_TABLE_PLACEHOLDER",
       Item: {
         stopId: { S: stopId },
-        status: { S: status },
+        status: { S: status as StopStatusCategory },
         evidenceStrength: { N: evidenceStrength.toString() },
         latestObservationAt: { S: latestObservationAt },
         explanation: { S: explanation },

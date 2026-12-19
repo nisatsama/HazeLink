@@ -553,8 +553,16 @@ describe('HazeLink Status Engine', () => {
 
 // Export test utilities for use in other test files
 export const testUtils = {
-  testConfig,
+  testConfig: testConfig,
   now: new Date('2024-01-15T12:00:00Z'),
+};
+
+// Export testConfig for direct import if needed
+const testConfig = {
+  freshnessWindowSeconds: 600,
+  tauSeconds: 600,
+  minReporters: 2,
+  minAgreement: 0.67,
 };
 
 export { testConfig };
