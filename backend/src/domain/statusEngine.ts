@@ -48,6 +48,7 @@ interface ObservationRecord {
   eventType: EventType;
   reporterId: string;
   receivedAt: string;
+  reporterIsPseudonymous?: boolean;
 }
 
 interface StatusEngineConfig {
@@ -242,25 +243,26 @@ function generateExplanation(
   validReportCount: number,
   evidenceStrength: number
 ): string {
+  const scoreText = `Evidence strength: ${Math.round(evidenceStrength)}.`;
   switch (status) {
     case "ACTIVE":
-      return `Recently active — ${uniqueReporterCount === 1 ? "one reporter" : `${uniqueReporterCount} independent reporters`} reported vehicles recently.`;
+      return `Recently active — ${uniqueReporterCount === 1 ? "one reporter" : `${uniqueReporterCount} independent reporters`} reported vehicles recently. ${scoreText}`;
     case "LIMITED_CAPACITY":
-      return `Limited capacity — recent reports indicate that passing vehicles are frequently full.`;
+      return `Limited capacity — recent reports indicate that passing vehicles are frequently full. ${scoreText}`;
     case "FOG_DELAY":
-      return `Fog delay — multiple commuters report fog-related delays.`;
+      return `Fog delay — multiple commuters report fog-related delays. ${scoreText}`;
     case "POSSIBLY_DISRUPTED":
-      return `Possibly disrupted — multiple commuters report interrupted service.`;
+      return `Possibly disrupted — multiple commuters report interrupted service. ${scoreText}`;
     case "CONFLICTING_REPORTS":
-      return `Conflicting reports — ${validReportCount} observations from the community disagree with each other.`;
+      return `Conflicting reports — ${validReportCount} observations from the community disagree with each other. ${scoreText}`;
     case "UNKNOWN":
       if (uniqueReporterCount === 0) {
         return "Unknown — there is insufficient recent evidence to determine current service conditions.";
       }
       if (uniqueReporterCount === 1) {
-        return `Unknown — there is only one report, which is insufficient for corroboration.`;
+        return `Unknown — there is only one report, which is insufficient for corroboration. ${scoreText}`;
       }
-      return `Unknown — there is insufficient agreement between ${uniqueReporterCount} reports to determine current service conditions.`;
+      return `Unknown — there is insufficient agreement between ${uniqueReporterCount} reports to determine current service conditions. ${scoreText}`;
     default:
       return "Unknown — status could not be determined.";
   }
@@ -325,8 +327,10 @@ export async function process(
   const uniqueReporterCount = deduplicated.length;
   const corroboration = calculateCorroboration(uniqueReporterCount);
 
+  const validReportCount = deduplicated.length;
+
   // Step 8: Calculate evidence strength C = 100 × F × A × R
-  const evidenceStrength = calculateEvidenceStrength(averageFreshnessWeight, agreement, corroboration);
+  const calculatedEvidenceStrength = calculateEvidenceStrength(averageFreshnessWeight, agreement, corroboration);
 
   // Step 9: Classify status using conservative rules
   const { status: classifiedStatus, sufficient: evidenceSufficient, reason } = classifyStatus(
@@ -347,12 +351,12 @@ export async function process(
 
   return {
     status: classifiedStatus,
-    evidenceStrength: Math.round(evidenceStrength),
+    evidenceStrength: Math.round(calculatedEvidenceStrength),
     uniqueReporterCount,
     validReportCount: deduplicated.length,
     dominantCategory: dominant as StopStatusCategory,
     agreement: Math.round(agreement * 100) / 100,
-    corroboration: Math.round(corrobobration * 100) / 100,
+    corroboration: Math.round(corroboration * 100) / 100,
     freshnessWeight: Math.round(averageFreshnessWeight * 100) / 100,
     lastUpdated,
     explanation,
