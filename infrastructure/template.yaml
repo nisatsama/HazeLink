@@ -1,7 +1,5 @@
 # HazeLink — AWS SAM Template
 # Infrastructure as code for the serverless backend.
-# NOTE: SAM CLI is not installed in this environment, so `sam validate` cannot be run.
-# This file is kept for version control and will be validated locally when SAM CLI is available.
 
 AWSTemplateFormatVersion: "2010-09-01"
 Transform: AWS::Serverless-2016-10-31
@@ -10,23 +8,26 @@ Description: >
   HazeLink — Community-powered shared transportation reliability platform.
   Serverless backend with API Gateway, Lambda, SQS FIFO, DynamoDB, and EventBridge.
 
-# --- Parameters ---
-
 Parameters:
-  # Environment identifier (e.g. dev, staging, prod)
   Environment:
     Type: String
     Default: "dev"
-    Description: Environment identifier for resource naming
-
-# --- Global Properties ---
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment identifier for resource naming and stage name
+  CorsOrigin:
+    Type: String
+    Default: "http://localhost:5173"
+    Description: Allowed CORS origin for the frontend
 
 Conditions:
   IsProduction: !Equals [!Ref Environment, "prod"]
 
-# --- DynamoDB Tables ---
+Resources:
+  # --- DynamoDB Tables (On-Demand Billing) ---
 
-# Observations table — append-only log of community reports
   HazeLinkObservationsTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -51,10 +52,7 @@ Conditions:
               KeyType: HASH
           Projection:
             Type: ALL
-          ProvisionedReadCapacityUnits: 5
-          ProvisionedWriteCapacityUnits: 5
 
-# Stop statuses table — current calculated status per stop
   HazeLinkStopStatusesTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -67,7 +65,6 @@ Conditions:
         - AttributeName: stopId
           KeyType: HASH
 
-# Idempotency table — prevents duplicate report processing
   HazeLinkIdempotencyTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -80,9 +77,16 @@ Conditions:
         - AttributeName: reportId
           KeyType: HASH
 
-# --- SQS FIFO Queue ---
+  # --- SQS FIFO Queue & Dead-Letter Queue ---
 
-# Observation processing queue
+  HazeLinkObservationsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-Observations.fifo.dlq"
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      MessageRetentionSeconds: 1209600
+
   HazeLinkObservationsQueue:
     Type: AWS::SQS::Queue
     Properties:
@@ -92,95 +96,86 @@ Conditions:
       MessageRetentionSeconds: 1209600
       VisibilityTimeoutSeconds: 30
       RedrivePolicy:
-        deadLetterTargetArn: !Ref HazeLinkObservationsDeadLetterQueue
+        deadLetterTargetArn: !GetAtt HazeLinkObservationsDeadLetterQueue.Arn
         maxReceiveCount: 5
       Tags:
         - Key: Environment
           Value: !Ref Environment
 
-# Dead-letter queue for failed observation processing
-  HazeLinkObservationsDeadLetterQueue:
-    Type: AWS::SQS::Queue
+  # --- API Gateway ---
+
+  HazeLinkApi:
+    Type: AWS::Serverless::Api
     Properties:
-      QueueName: !Sub "${AWS::StackName}-Observations.fifo.dlq"
-      FifoQueue: true
-      ContentBasedDeduplication: false
+      Name: !Sub "${AWS::StackName}-Api"
+      StageName: !Ref Environment
+      Cors:
+        AllowOrigin: !Sub "'${CorsOrigin}'"
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type'"
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          CachingEnabled: false
+          ThrottlingBurstLimit: 100
+          ThrottlingRateLimit: 50
 
-# Grant the processing Lambda permission to read from the queue
-  HazeLinkQueueReadPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      FunctionName: !Ref HazeLinkObservationProcessorLambda
-      Action: "sqs:ReceiveMessage"
-      Principal: "sqs.amazonaws.com"
-      SourceArn: !GetAtt HazeLinkObservationsQueue.Arn
+  # --- Lambda Functions ---
 
-# Redrive policy configuration
-  HazeLinkObservationsQueueRedrivePolicy:
-    Type: AWS::SQS::QueueAttribute
-    Properties:
-      QueueName: !Ref HazeLinkObservationsQueue
-      AttributeName: RedrivePolicy
-      Value: !Join [":", [!GetAtt HazeLinkObservationsDeadLetterQueue.Arn, "5"]]
-
-# --- EventBridge Scheduler ---
-
-# Stale-data evaluation scheduler (cron expression: every 30 seconds in dev, every 60 seconds in prod)
-  HazeLinkStaleDataScheduler:
-    Type: AWS::Events::Rule
-    Properties:
-      Name: !Sub "${AWS::StackName}-StaleDataScheduler"
-      Description: >
-        Periodic trigger for stale-data evaluation Lambda.
-        Runs every 30 seconds in dev, every 60 seconds in prod.
-      ScheduleExpression: !If
-        - IsProduction
-        - "rate(60 seconds)"
-        - "rate(30 seconds)"
-      State: ENABLED
-      Targets:
-        - Arn: !GetAtt HazeLinkStaleDataLambda.Arn
-          Id: HazeLinkStaleDataTarget
-
-# Permission for EventBridge to invoke the stale-data Lambda
-  HazeLinkEventBridgeInvokePermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      FunctionName: !Ref HazeLinkStaleDataLambda
-      Action: "lambda:InvokeFunction"
-      Principal: "events.amazonaws.com"
-      SourceArn: !GetAtt HazeLinkStaleDataScheduler.Arn
-
-# --- Lambda Functions ---
-
-# Health check and route retrieval
-  HazeLinkHealthLambda:
+  HazeLinkQueryLambda:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "${AWS::StackName}-Health"
+      FunctionName: !Sub "${AWS::StackName}-Query"
       Runtime: nodejs20.x
-      Handler: dist/handlers/health.handler
+      Handler: dist/handlers/query.handler
       CodeUri: ../backend
-      Timeout: 5
+      Timeout: 10
+      MemorySize: 128
       Environment:
         Variables:
           OBSERVATIONS_TABLE: !Ref HazeLinkObservationsTable
           STOP_STATUSES_TABLE: !Ref HazeLinkStopStatusesTable
-          IDEMPOTENCY_TABLE: !Ref HazeLinkIdempotencyTable
-          OBSERVATIONS_QUEUE: !Ref HazeLinkObservationsQueue
-          DEFAULT_CORS_ORIGIN: !If [IsProduction, "*", "http://localhost:5173"]
+          DEFAULT_CORS_ORIGIN: !Ref CorsOrigin
       Policies:
-        - DynamoDBCrudPolicy:
+        - DynamoDBReadPolicy:
             TableName: !Ref HazeLinkObservationsTable
-        - DynamoDBCrudPolicy:
+        - DynamoDBReadPolicy:
             TableName: !Ref HazeLinkStopStatusesTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref HazeLinkIdempotencyTable
+      Events:
+        GetHealth:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HazeLinkApi
+            Path: /health
+            Method: GET
+        GetRoutes:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HazeLinkApi
+            Path: /routes
+            Method: GET
+        GetRouteStops:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HazeLinkApi
+            Path: /routes/{routeId}/stops
+            Method: GET
+        GetStopStatus:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HazeLinkApi
+            Path: /stops/{stopId}/status
+            Method: GET
+        GetStopReports:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HazeLinkApi
+            Path: /stops/{stopId}/reports
+            Method: GET
       Tags:
         - Key: Component
-          Value: health
+          Value: query
 
-# Observation ingestion Lambda
   HazeLinkIngestionLambda:
     Type: AWS::Serverless::Function
     Properties:
@@ -189,22 +184,25 @@ Conditions:
       Handler: dist/handlers/ingestion.handler
       CodeUri: ../backend
       Timeout: 10
+      MemorySize: 128
       Environment:
         Variables:
-          OBSERVATIONS_TABLE: !Ref HazeLinkObservationsTable
-          IDEMPOTENCY_TABLE: !Ref HazeLinkIdempotencyTable
           OBSERVATIONS_QUEUE: !Ref HazeLinkObservationsQueue
-          DEFAULT_CORS_ORIGIN: !If [IsProduction, "*", "http://localhost:5173"]
+          DEFAULT_CORS_ORIGIN: !Ref CorsOrigin
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref HazeLinkObservationsTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref HazeLinkIdempotencyTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt HazeLinkObservationsQueue.QueueName
+      Events:
+        PostObservation:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HazeLinkApi
+            Path: /observations
+            Method: POST
       Tags:
         - Key: Component
           Value: ingestion
 
-# SQS observation processor Lambda
   HazeLinkObservationProcessorLambda:
     Type: AWS::Serverless::Function
     Properties:
@@ -218,7 +216,7 @@ Conditions:
         SQSEvent:
           Type: SQS
           Properties:
-            Queue: !Ref HazeLinkObservationsQueue
+            Queue: !GetAtt HazeLinkObservationsQueue.Arn
             BatchSize: 1
             Enabled: true
       Environment:
@@ -241,7 +239,6 @@ Conditions:
         - Key: Component
           Value: processor
 
-# Stale-data evaluation Lambda
   HazeLinkStaleDataLambda:
     Type: AWS::Serverless::Function
     Properties:
@@ -250,133 +247,68 @@ Conditions:
       Handler: dist/handlers/staleData.handler
       CodeUri: ../backend
       Timeout: 30
+      MemorySize: 128
       Environment:
         Variables:
           OBSERVATIONS_TABLE: !Ref HazeLinkObservationsTable
           STOP_STATUSES_TABLE: !Ref HazeLinkStopStatusesTable
-          IDEMPOTENCY_TABLE: !Ref HazeLinkIdempotencyTable
           FRESHNESS_WINDOW_SECONDS: "600"
           TAU_SECONDS: "600"
           MIN_REPORTERS: "2"
           MIN_AGREEMENT: "0.67"
       Policies:
-        - DynamoDBCrudPolicy:
+        - DynamoDBReadPolicy:
             TableName: !Ref HazeLinkObservationsTable
         - DynamoDBCrudPolicy:
             TableName: !Ref HazeLinkStopStatusesTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref HazeLinkIdempotencyTable
+      Events:
+        StaleDataSchedule:
+          Type: Schedule
+          Properties:
+            Name: !Sub "${AWS::StackName}-StaleDataScheduler"
+            Description: Periodic trigger for stale-observation evaluation
+            Schedule: "rate(1 minute)"
+            Enabled: true
       Tags:
         - Key: Component
           Value: stale-data
 
-# --- API Gateway ---
+  # --- CloudWatch Log Groups (14-day retention for cost control) ---
 
-# Health endpoint
-  HazeLinkHealthEndpoint:
-    Type: AWS::Serverless::Api
+  QueryLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
     Properties:
-      StageName: !If [IsProduction, "prod", "dev"]
-      Name: !Sub "${AWS::StackName}-Api"
-      Auth:
-        DefaultAuthorizationType: NONE
-      MethodSettings:
-        - ResourcePath: "/*"
-          Settings:
-            CachingEnabled: false
-            ThrottlingBurstLimit: 100
-            ThrottlingRateLimit: 50
-      DefinitionBody:
-        swagger: "2.0"
-        info:
-          title: HazeLink API
-          version: "0.1.0"
-        paths:
-          /health:
-            get:
-              x-amazon-apigateway-integration:
-                responses:
-                  default:
-                    statusCode: "200"
-                    responseParameters:
-                      method.response.header.Content-Type: "'application/json'"
-                uri:
-                  Fn::Sub:
-                    - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations"
-                    - FunctionArn: !GetAtt HazeLinkHealthLambda.Arn
-          /routes:
-            get:
-              x-amazon-apigateway-integration:
-                responses:
-                  default:
-                    statusCode: "200"
-                    responseParameters:
-                      method.response.header.Content-Type: "'application/json'"
-                uri:
-                  Fn::Sub:
-                    - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31-functions/${FunctionArn}/invocations"
-                    - FunctionArn: !GetAtt HazeLinkHealthLambda.Arn
-          /routes/{routeId}/stops:
-            get:
-              x-amazon-apigateway-integration:
-                responses:
-                  default:
-                    statusCode: "200"
-                    responseParameters:
-                      method.response.header.Content-Type: "'application/json'"
-                uri:
-                  Fn::Sub:
-                    - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31-functions/${FunctionArn}/invocations"
-                    - FunctionArn: !GetAtt HazeLinkHealthLambda.Arn
-          /stops/{stopId}/status:
-            get:
-              x-amazon-apigateway-integration:
-                responses:
-                  default:
-                    statusCode: "200"
-                    responseParameters:
-                      method.response.header.Content-Type: "'application/json'"
-                uri:
-                  Fn::Sub:
-                    - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31-functions/${FunctionArn}/invocations"
-                    - FunctionArn: !GetAtt HazeLinkHealthLambda.Arn
-          /stops/{stopId}/reports:
-            get:
-              x-amazon-apigateway-integration:
-                responses:
-                  default:
-                    statusCode: "200"
-                    responseParameters:
-                      method.response.header.Content-Type: "'application/json'"
-                uri:
-                  Fn::Sub:
-                    - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31-functions/${FunctionArn}/invocations"
-                    - FunctionArn: !GetAtt HazeLinkHealthLambda.Arn
-          /observations:
-            post:
-              x-amazon-apigateway-integration:
-                responses:
-                  default:
-                    statusCode: "200"
-                    responseParameters:
-                      method.response.header.Content-Type: "'application/json'"
-                uri:
-                  Fn::Sub:
-                    - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31-functions/${FunctionArn}/invocations"
-                    - FunctionArn: !GetAtt HazeLinkIngestionLambda.Arn
+      LogGroupName: !Sub "/aws/lambda/${HazeLinkQueryLambda}"
+      RetentionInDays: 14
 
-# --- Outputs ---
+  IngestionLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${HazeLinkIngestionLambda}"
+      RetentionInDays: 14
+
+  ProcessorLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${HazeLinkObservationProcessorLambda}"
+      RetentionInDays: 14
+
+  StaleDataLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${HazeLinkStaleDataLambda}"
+      RetentionInDays: 14
 
 Outputs:
+  ApiBaseUrl:
+    Description: API Gateway base URL
+    Value: !Sub "https://${HazeLinkApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
   HealthEndpoint:
     Description: API Gateway health check endpoint
-    Value: !Sub "https://${ApiGatewayUrl}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/health"
+    Value: !Sub "https://${HazeLinkApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/health"
   IngestionEndpoint:
     Description: API Gateway observation submission endpoint
-    Value: !Sub "https://${ApiGatewayUrl}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/observations"
+    Value: !Sub "https://${HazeLinkApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/observations"
   ObservationsQueueUrl:
     Description: SQS FIFO queue URL for observation processing
     Value: !Ref HazeLinkObservationsQueue
-  StaleDataScheduler:
-    Description: EventBridge scheduler for stale-data evaluation
-    Value: !Ref HazeLinkStaleDataScheduler

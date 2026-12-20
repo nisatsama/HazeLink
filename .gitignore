@@ -41,3 +41,7 @@ pnpm-debug.log*
 # misc
 .turbo
 *.tsbuildinfo
+# Nested dependencies and build artifacts
+**/node_modules/
+**/dist/
+**/coverage/

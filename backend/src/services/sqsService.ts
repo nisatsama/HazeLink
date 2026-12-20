@@ -11,6 +11,9 @@
  *   processing Lambda must still check the idempotency table before
  *   persisting.
  */
+import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
+
+const sqsClient = new SQSClient({});
 
 export async function sendToSQS(
   payload: {
@@ -23,16 +26,30 @@ export async function sendToSQS(
     timestamp: string;
   }
 ): Promise<string> {
-  // In this environment, we simulate the SQS message sending
-  // In production, this would use the AWS SDK SQS client
-  const messageId = `msg-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+  const queueUrl = process.env.OBSERVATIONS_QUEUE;
+  if (!queueUrl) {
+    throw new Error("OBSERVATIONS_QUEUE environment variable is not configured");
+  }
 
-  // Log the simulated message
-  console.log("SQS message sent (simulated):", {
-    ...payload,
-    messageGroupId: payload.stopId,
-    messageDeduplicationId: payload.reportId,
+  const command = new SendMessageCommand({
+    QueueUrl: queueUrl,
+    MessageBody: JSON.stringify(payload),
+    MessageGroupId: payload.stopId,
+    MessageDeduplicationId: payload.reportId,
   });
+
+  const result = await sqsClient.send(command);
+  const messageId = result.MessageId || payload.reportId;
+
+  console.log(
+    JSON.stringify({
+      level: "info",
+      event: "sqs_message_sent",
+      messageId,
+      stopId: payload.stopId,
+      reportId: payload.reportId,
+    })
+  );
 
   return messageId;
 }

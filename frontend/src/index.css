@@ -1,0 +1,23 @@
+/* HazeLink — Demo Dashboard Base Styles */
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: #f8f9fa;
+}
+
+/* Utility classes used in DashboardDemo */
+.text-lg { font-size: 1.125rem; }
+.font-medium { font-weight: 500; }
+.text-slate-700 { color: #334155; }
+.text-sm { font-size: 0.875rem; }
+.text-slate-500 { color: #64748b; }
+.mb-1 { margin-bottom: 0.25rem; }
+
+/* Button reset for demo */
+button {
+  font-family: inherit;
+}

@@ -69,8 +69,10 @@ const DEFAULT_CONFIG: StatusEngineConfig = {
 /** Calculate freshness weight for an observation */
 function calculateFreshnessWeight(
   receivedAt: string,
-  referenceTime?: Date
+  referenceTime?: Date,
+  config?: StatusEngineConfig
 ): number {
+  const cfg = config || DEFAULT_CONFIG;
   const now = referenceTime || new Date();
   const received = new Date(receivedAt);
 
@@ -78,9 +80,9 @@ function calculateFreshnessWeight(
   if (received > now) return 1; // Future observation
 
   const ageSeconds = (now.getTime() - received.getTime()) / 1000;
-  if (ageSeconds > DEFAULT_CONFIG.freshnessWindowSeconds) return 0;
+  if (ageSeconds > cfg.freshnessWindowSeconds) return 0;
 
-  return Math.exp(-ageSeconds / DEFAULT_CONFIG.tauSeconds);
+  return Math.exp(-ageSeconds / cfg.tauSeconds);
 }
 
 /** Map event type to status category */
@@ -102,12 +104,15 @@ function mapEventToStatus(eventType: EventType): StopStatusCategory {
 
 /** Deduplicate observations by reporter, keeping latest valid per reporter */
 function deduplicateByReporter(
-  observations: ObservationRecord[]
+  observations: ObservationRecord[],
+  referenceTime?: Date,
+  config?: StatusEngineConfig
 ): ObservationRecord[] {
   const reporterMap = new Map<string, ObservationRecord>();
+  const now = referenceTime || new Date();
 
   for (const obs of observations) {
-    const freshness = calculateFreshnessWeight(obs.receivedAt);
+    const freshness = calculateFreshnessWeight(obs.receivedAt, now, config);
     if (freshness === 0) continue;
 
     const existing = reporterMap.get(obs.reporterId);
@@ -121,33 +126,31 @@ function deduplicateByReporter(
 
 /** Group deduplicated observations by status category */
 function groupByStatus(
-  observations: ObservationRecord[]
+  observations: ObservationRecord[],
+  referenceTime?: Date,
+  config?: StatusEngineConfig
 ): Map<StopStatusCategory, { count: number; weights: number[] }> {
   const groups = new Map<StopStatusCategory, { count: number; weights: number[] }>();
 
   for (const obs of observations) {
     const category = mapEventToStatus(obs.eventType);
+    const weight = calculateFreshnessWeight(obs.receivedAt, referenceTime, config);
     const existing = groups.get(category);
 
     if (existing) {
       groups.set(category, {
         count: existing.count + 1,
-        weights: [...existing.weights, freshnessWeightFor(obs)],
+        weights: [...existing.weights, weight],
       });
     } else {
       groups.set(category, {
         count: 1,
-        weights: [freshnessWeightFor(obs)],
+        weights: [weight],
       });
     }
   }
 
   return groups;
-}
-
-/** Get freshness weight for a single observation */
-function freshnessWeightFor(obs: ObservationRecord): number {
-  return calculateFreshnessWeight(obs.receivedAt);
 }
 
 /** Determine dominant status category */
@@ -284,40 +287,32 @@ export interface StatusResult {
   reason: string;
 }
 
-/** Process observations and calculate transport status */
-export async function process(
+/** Process observations and calculate transport status (synchronous, pure computation) */
+export function process(
   observations: ObservationRecord[],
   referenceTime?: Date,
   config?: Partial<StatusEngineConfig>
-): Promise<StatusResult> {
+): StatusResult {
   const engineConfig: StatusEngineConfig = {
     ...DEFAULT_CONFIG,
     ...config,
   };
+  const now = referenceTime || new Date();
 
-  // Step 1: Filter stale observations, calculate freshness weights
-  const validObservations: ObservationRecord[] = [];
-  const weights: Map<string, number> = new Map();
-
-  for (const obs of observations) {
-    const freshness = calculateFreshnessWeight(obs.receivedAt, referenceTime);
-    if (freshness > 0) {
-      validObservations.push(obs);
-      weights.set(obs.reporterId, freshness);
-    }
-  }
-
-  // Step 2: Deduplicate by reporter
-  const deduplicated = deduplicateByReporter(validObservations);
+  // Step 1 & 2: Filter stale observations and deduplicate by reporter (keeping latest valid)
+  const deduplicated = deduplicateByReporter(observations, now, engineConfig);
 
   // Step 3: Group by status category
-  const groups = groupByStatus(deduplicated);
+  const groups = groupByStatus(deduplicated, now, engineConfig);
 
   // Step 4: Determine dominant category
   const dominant = determineDominantCategory(groups) || "UNKNOWN";
 
   // Step 5: Calculate F (average freshness weight)
-  const totalWeight = deduplicated.reduce((sum, obs) => sum + (weights.get(obs.reporterId) || 0), 0);
+  const totalWeight = deduplicated.reduce(
+    (sum, obs) => sum + calculateFreshnessWeight(obs.receivedAt, now, engineConfig),
+    0
+  );
   const averageFreshnessWeight = deduplicated.length > 0 ? totalWeight / deduplicated.length : 0;
 
   // Step 6: Calculate A (agreement)
@@ -327,18 +322,42 @@ export async function process(
   const uniqueReporterCount = deduplicated.length;
   const corroboration = calculateCorroboration(uniqueReporterCount);
 
-  const validReportCount = deduplicated.length;
-
   // Step 8: Calculate evidence strength C = 100 × F × A × R
   const calculatedEvidenceStrength = calculateEvidenceStrength(averageFreshnessWeight, agreement, corroboration);
 
   // Step 9: Classify status using conservative rules
-  const { status: classifiedStatus, sufficient: evidenceSufficient, reason } = classifyStatus(
-    uniqueReporterCount,
-    agreement,
-    engineConfig.minReporters,
-    engineConfig.minAgreement
-  );
+  // Future-dated observations must not establish operational status
+  const nonFutureCount = deduplicated.filter((obs) => new Date(obs.receivedAt) <= now).length;
+  let classifiedStatus: StopStatusCategory;
+  let evidenceSufficient: boolean;
+  let reason: string;
+
+  if (uniqueReporterCount >= engineConfig.minReporters && nonFutureCount < engineConfig.minReporters) {
+    classifiedStatus = "UNKNOWN";
+    evidenceSufficient = false;
+    reason = "Future-dated observations cannot establish current status";
+  } else {
+    const classification = classifyStatus(
+      uniqueReporterCount,
+      agreement,
+      engineConfig.minReporters,
+      engineConfig.minAgreement
+    );
+    evidenceSufficient = classification.sufficient;
+    classifiedStatus =
+      classification.sufficient && classification.status !== "CONFLICTING_REPORTS"
+        ? (dominant as StopStatusCategory)
+        : classification.status;
+    reason =
+      classifiedStatus === "ACTIVE"
+        ? "Recently active — multiple independent reporters agree on current conditions"
+        : classification.reason;
+  }
+
+  const dominantCategory: StopStatusCategory =
+    classifiedStatus === "CONFLICTING_REPORTS"
+      ? "CONFLICTING_REPORTS"
+      : (dominant as StopStatusCategory);
 
   // Step 10: Generate explanation
   const lastUpdated = new Date().toISOString();
@@ -346,7 +365,7 @@ export async function process(
     classifiedStatus,
     uniqueReporterCount,
     deduplicated.length,
-    evidenceStrength
+    calculatedEvidenceStrength
   );
 
   return {
@@ -354,13 +373,51 @@ export async function process(
     evidenceStrength: Math.round(calculatedEvidenceStrength),
     uniqueReporterCount,
     validReportCount: deduplicated.length,
-    dominantCategory: dominant as StopStatusCategory,
+    dominantCategory,
     agreement: Math.round(agreement * 100) / 100,
     corroboration: Math.round(corroboration * 100) / 100,
     freshnessWeight: Math.round(averageFreshnessWeight * 100) / 100,
     lastUpdated,
     explanation,
-    evidenceSufficient: evidenceSufficient,
+    evidenceSufficient,
     reason,
   };
 }
+
+/** Export the status engine as a namespaced object (used by tests and handlers) */
+export const statusEngine = {
+  process,
+  DEFAULT_CONFIG,
+  calculateFreshnessWeight,
+  deduplicateByReporter,
+  groupByStatus,
+  groupByStatusCategory: groupByStatus,
+  determineDominantCategory,
+  calculateAgreement,
+  calculateCorroboration,
+  calculateEvidenceStrength,
+  classifyStatus,
+  generateExplanation,
+  mapEventToStatus,
+};
+
+export type {
+  StatusEngineConfig,
+  ObservationRecord,
+  StopStatusCategory,
+  EventType,
+};
+
+// Export internal helpers so tests can access them (e.g., statusEngine['calculateFreshnessWeight'])
+export {
+  calculateFreshnessWeight,
+  mapEventToStatus,
+  deduplicateByReporter,
+  groupByStatus,
+  determineDominantCategory,
+  calculateAgreement,
+  calculateCorroboration,
+  calculateEvidenceStrength,
+  classifyStatus,
+  generateExplanation,
+};

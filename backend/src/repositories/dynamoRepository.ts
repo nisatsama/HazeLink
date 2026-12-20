@@ -43,6 +43,21 @@ type ObservationRecord = {
  * - reportId is stored as an attribute (not part of the key) for idempotency lookups.
  * - GSI on reportId enables fast duplicate checks.
  */
+const getObservationsTable = (): string =>
+  process.env.OBSERVATIONS_TABLE || "OBSERVATIONS_TABLE_PLACEHOLDER";
+
+const getStopStatusesTable = (): string =>
+  process.env.STOP_STATUSES_TABLE || "STOP_STATUSES_TABLE_PLACEHOLDER";
+
+export interface StoredStopStatus {
+  stopId: string;
+  status: StopStatusCategory;
+  evidenceStrength: number;
+  latestObservationAt: string;
+  explanation: string;
+  updatedAt?: string;
+}
+
 export class DynamoDbRepository {
   private client: DynamoDBClient;
 
@@ -67,7 +82,7 @@ export class DynamoDbRepository {
     }
   ): Promise<void> {
     const input: PutItemCommandInput = {
-      TableName: "OBSERVATIONS_TABLE_PLACEHOLDER",
+      TableName: getObservationsTable(),
       Item: marshall({
         stopId: record.stopId,
         receivedAt: record.receivedAt,
@@ -91,21 +106,24 @@ export class DynamoDbRepository {
   async getObservationByReportId(
     reportId: string
   ): Promise<ObservationRecord | null> {
-    const input: GetItemCommandInput = {
-      TableName: "OBSERVATIONS_TABLE_PLACEHOLDER",
-      Key: {
-        reportId: { S: reportId },
+    const input: QueryCommandInput = {
+      TableName: getObservationsTable(),
+      IndexName: "reportId-index",
+      KeyConditionExpression: "reportId = :rid",
+      ExpressionAttributeValues: {
+        ":rid": { S: reportId },
       },
+      Limit: 1,
     };
 
-    const command = new GetItemCommand(input);
+    const command = new QueryCommand(input);
     const response = await this.client.send(command);
 
-    if (!response.Item) {
+    if (!response.Items || response.Items.length === 0) {
       return null;
     }
 
-    const item = unmarshall(response.Item) as ObservationRecord;
+    const item = unmarshall(response.Items[0]) as ObservationRecord;
     return {
       reportId: item.reportId,
       stopId: item.stopId,
@@ -129,7 +147,7 @@ export class DynamoDbRepository {
     limit?: number
   ): Promise<ObservationRecord[]> {
     const params: QueryCommandInput = {
-      TableName: "OBSERVATIONS_TABLE_PLACEHOLDER",
+      TableName: getObservationsTable(),
       KeyConditionExpression: "stopId = :sk",
       ExpressionAttributeValues: {
         ":sk": { S: stopId },
@@ -160,6 +178,25 @@ export class DynamoDbRepository {
   }
 
   /**
+   * Fetch current calculated stop status from DynamoDB.
+   */
+  async getStopStatus(stopId: string): Promise<StoredStopStatus | null> {
+    const input: GetItemCommandInput = {
+      TableName: getStopStatusesTable(),
+      Key: {
+        stopId: { S: stopId },
+      },
+    };
+
+    const response = await this.client.send(new GetItemCommand(input));
+    if (!response.Item) {
+      return null;
+    }
+
+    return unmarshall(response.Item) as StoredStopStatus;
+  }
+
+  /**
    * Update the calculated stop status in DynamoDB.
    *
    * @param stopId The stop identifier.
@@ -176,7 +213,7 @@ export class DynamoDbRepository {
     explanation: string
   ): Promise<void> {
     const input: PutItemCommandInput = {
-      TableName: "STOP_STATUSES_TABLE_PLACEHOLDER",
+      TableName: getStopStatusesTable(),
       Item: marshall({
         stopId,
         status,
@@ -185,7 +222,6 @@ export class DynamoDbRepository {
         explanation,
         updatedAt: new Date().toISOString(),
       }),
-      ConditionExpression: "attribute_exists(stopId)", // Ensure stop exists
     };
 
     await this.client.send(new PutItemCommand(input));

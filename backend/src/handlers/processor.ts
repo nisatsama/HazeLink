@@ -24,17 +24,29 @@ import { SQSClient, DeleteMessageCommand } from "@aws-sdk/client-sqs";
 import {
   DynamoDBClient,
   PutItemCommand,
-  UpdateItemCommand,
   GetItemCommand,
   QueryCommand,
 } from "@aws-sdk/client-dynamodb";
-import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
+import { unmarshall } from "@aws-sdk/util-dynamodb";
 
-import { process as statusEngineProcess } from "../domain/statusEngine";
-import {
-  ObservationRecord,
-  StopStatusCategory,
-} from "../domain/types";
+import { process as statusEngineProcess, type StatusEngineConfig } from "../domain/statusEngine";
+import { ObservationRecord } from "../domain/types";
+
+const getObservationsTable = (): string =>
+  process.env.OBSERVATIONS_TABLE || "OBSERVATIONS_TABLE_PLACEHOLDER";
+
+const getStopStatusesTable = (): string =>
+  process.env.STOP_STATUSES_TABLE || "STOP_STATUSES_TABLE_PLACEHOLDER";
+
+const getIdempotencyTable = (): string =>
+  process.env.IDEMPOTENCY_TABLE || "IDEMPOTENCY_TABLE_PLACEHOLDER";
+
+const getEngineConfig = (): Partial<StatusEngineConfig> => ({
+  freshnessWindowSeconds: Number(process.env.FRESHNESS_WINDOW_SECONDS || 600),
+  tauSeconds: Number(process.env.TAU_SECONDS || 600),
+  minReporters: Number(process.env.MIN_REPORTERS || 2),
+  minAgreement: Number(process.env.MIN_AGREEMENT || 0.67),
+});
 
 // Minimal interfaces for type checking without full AWS SDK dependencies
 interface MinimalSQSMessage {
@@ -59,6 +71,19 @@ interface MinimalSQSMessage {
 const sqsClient = new SQSClient({});
 const ddbClient = new DynamoDBClient({});
 
+/** AWS Lambda SQS event entry point */
+export const handler = async (event: {
+  Records?: MinimalSQSMessage[];
+}): Promise<void> => {
+  const records = event.Records || [];
+  for (const record of records) {
+    const result = await processSQSMessage(record);
+    if (result.status === "error") {
+      throw new Error(result.reason || `Failed to process SQS message ${result.reportId}`);
+    }
+  }
+};
+
 /** Process a single SQS observation message */
 export async function processSQSMessage(
   message: MinimalSQSMessage
@@ -80,7 +105,7 @@ export async function processSQSMessage(
     };
   }
 
-  const { reportId, routeId, stopId, eventType, reporterId, receivedAt } = body;
+  const { reportId, stopId, eventType } = body;
 
   if (!reportId || !stopId || !eventType) {
     return {
@@ -122,19 +147,30 @@ export async function processSQSMessage(
     console.error("Status recalculation failed:", statusResult.reason);
   }
 
-  // Delete the message from the queue (successful processing)
-  try {
-    await deleteMessage(message.receiptHandle);
-  } catch (deleteError) {
-    console.error("Failed to delete message from SQS:", deleteError);
-    // Return error but note that observation was stored
-    return {
-      status: "error",
-      reportId,
-      action: "stored",
-      reason: "Observation stored but failed to delete message from queue",
-    };
+  // Delete the message from the queue only when explicitly requested outside Lambda SQS trigger
+  if (process.env.DELETE_SQS_ON_PROCESS === "true" && message.receiptHandle) {
+    try {
+      await deleteMessage(message.receiptHandle);
+    } catch (deleteError) {
+      console.error("Failed to delete message from SQS:", deleteError);
+      return {
+        status: "error",
+        reportId,
+        action: "stored",
+        reason: "Observation stored but failed to delete message from queue",
+      };
+    }
   }
+
+  console.log(
+    JSON.stringify({
+      level: "info",
+      event: "observation_processed",
+      reportId,
+      stopId,
+      action: "stored",
+    })
+  );
 
   return {
     status: "ok",
@@ -148,7 +184,7 @@ export async function processSQSMessage(
 async function checkIdempotency(reportId: string): Promise<boolean> {
   try {
     const input = {
-      TableName: "IDEMPOTENCY_TABLE_PLACEHOLDER",
+      TableName: getIdempotencyTable(),
       Key: {
         reportId: { S: reportId },
       },
@@ -176,7 +212,7 @@ async function checkIdempotency(reportId: string): Promise<boolean> {
 async function storeObservation(body: any): Promise<{ status: string; reason: string }> {
   try {
     const input = {
-      TableName: "OBSERVATIONS_TABLE_PLACEHOLDER",
+      TableName: getObservationsTable(),
       Item: {
         stopId: { S: body.stopId },
         receivedAt: { S: body.receivedAt || new Date().toISOString() },
@@ -191,7 +227,7 @@ async function storeObservation(body: any): Promise<{ status: string; reason: st
     await ddbClient.send(new PutItemCommand(input));
 
     // Also record idempotency to prevent future duplicate processing
-    await recordIdempotency(body.reportId);
+    await recordIdempotency(body.reportId, body.stopId);
 
     return { status: "ok", reason: "Observation stored in DynamoDB" };
   } catch (error) {
@@ -201,14 +237,14 @@ async function storeObservation(body: any): Promise<{ status: string; reason: st
 }
 
 /** Record idempotency in the DynamoDB idempotency table */
-async function recordIdempotency(reportId: string): Promise<void> {
+async function recordIdempotency(reportId: string, stopId = ""): Promise<void> {
   try {
     const input = {
-      TableName: "IDEMPOTENCY_TABLE_PLACEHOLDER",
+      TableName: getIdempotencyTable(),
       Item: {
         reportId: { S: reportId },
         receivedAt: { S: new Date().toISOString() },
-        stopId: { S: "" }, // Will be populated by the caller's context
+        stopId: { S: stopId },
       },
       ConditionExpression: "attribute_not_exists(reportId)", // Ensure we don't overwrite
     };
@@ -225,7 +261,7 @@ async function recordIdempotency(reportId: string): Promise<void> {
 async function deleteMessage(receiptHandle: string): Promise<void> {
   try {
     const input = {
-      QueueUrl: "OBSERVATIONS_QUEUE_URL_PLACEHOLDER",
+      QueueUrl: process.env.OBSERVATIONS_QUEUE || "OBSERVATIONS_QUEUE_URL_PLACEHOLDER",
       ReceiptHandle: receiptHandle,
     };
 
@@ -252,8 +288,7 @@ async function recalculateStopStatus(stopId: string): Promise<{
         "UNKNOWN",
         0,
         new Date().toISOString(),
-        "No recent observations available",
-        "No observations found"
+        "No recent observations available"
       );
       return { status: "ok", reason: "No observations found, status set to UNKNOWN" };
     }
@@ -266,11 +301,12 @@ async function recalculateStopStatus(stopId: string): Promise<{
         eventType: obs.eventType as "VEHICLE_SEEN" | "VEHICLE_FULL" | "FOG_DELAY" | "SERVICE_PAUSED" | "SERVICE_RESUMED",
         reporterId: obs.reporterId || obs.S,
         receivedAt: obs.receivedAt || obs.S,
+        reporterIsPseudonymous: true,
       })
     );
 
     // Use the uncertainty-aware status engine to calculate status
-    const engineResult = await statusEngineProcess(observations);
+    const engineResult = statusEngineProcess(observations, new Date(), getEngineConfig());
 
     // Persist the full engine result to DynamoDB
     await updateStopStatus(
@@ -278,13 +314,12 @@ async function recalculateStopStatus(stopId: string): Promise<{
       engineResult.status,
       engineResult.evidenceStrength,
       engineResult.lastUpdated,
-      engineResult.explanation,
-      `Calculated using ${engineResult.uniqueReporterCount} unique reporters, evidence strength ${engineResult.evidenceStrength}`
+      engineResult.explanation
     );
 
     return {
       status: "ok",
-      reason: `Stop status recalculated to ${engineResult.status} (evidence strength ${engineResult.evidenceStrength})`,
+      reason: engineResult.reason,
     };
   } catch (error) {
     console.error("Recalculate stop status error:", error);
@@ -296,7 +331,7 @@ async function recalculateStopStatus(stopId: string): Promise<{
 async function getRecentObservations(stopId: string): Promise<any[]> {
   try {
     const input = {
-      TableName: "OBSERVATIONS_TABLE_PLACEHOLDER",
+      TableName: getObservationsTable(),
       KeyConditionExpression: "stopId = :sk",
       ExpressionAttributeValues: {
         ":sk": { S: stopId },
@@ -325,24 +360,22 @@ async function updateStopStatus(
   status: string,
   evidenceStrength: number,
   latestObservationAt: string,
-  explanation: string,
-  reason: string
+  explanation: string
 ): Promise<void> {
   try {
     const input = {
-      TableName: "STOP_STATUSES_TABLE_PLACEHOLDER",
+      TableName: getStopStatusesTable(),
       Item: {
         stopId: { S: stopId },
-        status: { S: status as StopStatusCategory },
+        status: { S: status },
         evidenceStrength: { N: evidenceStrength.toString() },
         latestObservationAt: { S: latestObservationAt },
         explanation: { S: explanation },
         updatedAt: { S: new Date().toISOString() },
       },
-      ConditionExpression: "attribute_exists(stopId)", // Ensure stop exists
     };
 
-    await ddbClient.send(new UpdateItemCommand(input));
+    await ddbClient.send(new PutItemCommand(input));
   } catch (error) {
     console.error("Update stop status error:", error);
     throw error;
