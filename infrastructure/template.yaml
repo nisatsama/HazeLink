@@ -1,7 +1,7 @@
 # HazeLink — AWS SAM Template
 # Infrastructure as code for the serverless backend.
 
-AWSTemplateFormatVersion: "2010-09-01"
+AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 
 Description: >
@@ -21,9 +21,6 @@ Parameters:
     Type: String
     Default: "http://localhost:5173"
     Description: Allowed CORS origin for the frontend
-
-Conditions:
-  IsProduction: !Equals [!Ref Environment, "prod"]
 
 Resources:
   # --- DynamoDB Tables (On-Demand Billing) ---
@@ -51,7 +48,7 @@ Resources:
             - AttributeName: reportId
               KeyType: HASH
           Projection:
-            Type: ALL
+            ProjectionType: ALL
 
   HazeLinkStopStatusesTable:
     Type: AWS::DynamoDB::Table
@@ -82,10 +79,10 @@ Resources:
   HazeLinkObservationsDeadLetterQueue:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: !Sub "${AWS::StackName}-Observations.fifo.dlq"
+      QueueName: !Sub "${AWS::StackName}-Observations-dlq.fifo"
       FifoQueue: true
       ContentBasedDeduplication: false
-      MessageRetentionSeconds: 1209600
+      MessageRetentionPeriod: 1209600
 
   HazeLinkObservationsQueue:
     Type: AWS::SQS::Queue
@@ -93,8 +90,8 @@ Resources:
       QueueName: !Sub "${AWS::StackName}-Observations.fifo"
       FifoQueue: true
       ContentBasedDeduplication: false
-      MessageRetentionSeconds: 1209600
-      VisibilityTimeoutSeconds: 30
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 180
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt HazeLinkObservationsDeadLetterQueue.Arn
         maxReceiveCount: 5
@@ -126,7 +123,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-Query"
-      Runtime: nodejs20.x
+      Runtime: nodejs24.x
       Handler: dist/handlers/query.handler
       CodeUri: ../backend
       Timeout: 10
@@ -173,14 +170,13 @@ Resources:
             Path: /stops/{stopId}/reports
             Method: GET
       Tags:
-        - Key: Component
-          Value: query
+        Component: query
 
   HazeLinkIngestionLambda:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-Ingestion"
-      Runtime: nodejs20.x
+      Runtime: nodejs24.x
       Handler: dist/handlers/ingestion.handler
       CodeUri: ../backend
       Timeout: 10
@@ -200,14 +196,13 @@ Resources:
             Path: /observations
             Method: POST
       Tags:
-        - Key: Component
-          Value: ingestion
+        Component: ingestion
 
   HazeLinkObservationProcessorLambda:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-Processor"
-      Runtime: nodejs20.x
+      Runtime: nodejs24.x
       Handler: dist/handlers/processor.handler
       CodeUri: ../backend
       Timeout: 30
@@ -236,14 +231,13 @@ Resources:
         - DynamoDBCrudPolicy:
             TableName: !Ref HazeLinkIdempotencyTable
       Tags:
-        - Key: Component
-          Value: processor
+        Component: processor
 
   HazeLinkStaleDataLambda:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-StaleData"
-      Runtime: nodejs20.x
+      Runtime: nodejs24.x
       Handler: dist/handlers/staleData.handler
       CodeUri: ../backend
       Timeout: 30
@@ -270,8 +264,7 @@ Resources:
             Schedule: "rate(1 minute)"
             Enabled: true
       Tags:
-        - Key: Component
-          Value: stale-data
+        Component: stale-data
 
   # --- CloudWatch Log Groups (14-day retention for cost control) ---
 
