@@ -3,13 +3,20 @@
   "private": true,
   "description": "HazeLink — community-powered shared transportation reliability platform",
   "version": "0.1.0",
+  "workspaces": [
+    "frontend",
+    "backend"
+  ],
   "scripts": {
-    "test": "cd backend && npm test",
-    "test:frontend": "cd frontend && npm test",
-    "typecheck": "cd backend && npm run typecheck && cd ../frontend && npm run typecheck",
-    "lint": "cd backend && npm run lint && cd ../frontend && npm run lint",
-    "build:backend": "cd backend && npm run build",
-    "build:frontend": "cd frontend && npm run build",
+    "dev": "npm run dev --workspace=@hazelink/frontend",
+    "build": "npm run build --workspace=@hazelink/backend && npm run build --workspace=@hazelink/frontend",
+    "preview": "npm run preview --workspace=@hazelink/frontend",
+    "test": "npm test --workspace=@hazelink/backend",
+    "test:frontend": "npm test --workspace=@hazelink/frontend",
+    "typecheck": "npm run typecheck --workspace=@hazelink/backend && npm run typecheck --workspace=@hazelink/frontend",
+    "lint": "npm run lint --workspace=@hazelink/backend && npm run lint --workspace=@hazelink/frontend",
+    "build:backend": "npm run build --workspace=@hazelink/backend",
+    "build:frontend": "npm run build --workspace=@hazelink/frontend",
     "sam:validate": "cd infrastructure && sam validate"
   },
   "engines": {
