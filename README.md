@@ -18,7 +18,7 @@ HazeLink is a community-powered transport reliability platform built for commute
 Traditional transit tools rely on static timetables, operator-published alerts, or vehicle GPS feeds—data sources that are frequently absent or out of date for local and informal routes. HazeLink takes a different approach: it aggregates recent, independent commuter observations at the stop level and evaluates them through a deterministic, uncertainty-aware status engine.
 
 Its central design principle is simple:
-
+https://hazelink-816029639599.asia-southeast1.run.app/
 > **Uncertainty should be communicated, not hidden.**
 
 When evidence is missing, stale, uncorroborated, or contradictory, HazeLink surfaces `UNKNOWN` or `CONFLICTING_REPORTS` rather than inventing an arrival prediction or assuming service has stopped.
